@@ -67,13 +67,16 @@ shared counter, no lock) is ever touched from a worker thread. Once every
 worker in the round has completed (or raised), the calling thread merges
 each worker's private sub-trace into the shared trace, in deterministic
 generation-then-node-index order (never thread-completion order), invokes
-``on_fire`` once per real fired step in that same order, advances the
-shared step budget by the real total steps consumed, and only then raises
-the first error from that round, again in that same deterministic order if
-any worker raised. This is the "no shared mutable state touched from a
-worker thread at all" discipline: simpler to reason about than a lock,
-and it is what makes the merged trace reproducible in content even though
-the underlying per-branch work happened concurrently.
+``on_fire`` once per real fired step of THIS generation in that same order
+-- right at this generation-merge point, DURING the walk, never buffered
+until the whole replay returns -- advances the shared step budget by the
+real total steps consumed, and only then raises the first error from that
+round, again in that same deterministic order if any worker raised. This is
+the "no shared mutable state touched from a worker thread at all"
+discipline: simpler to reason about than a lock, and it is what makes the
+merged trace reproducible in content even though the underlying per-branch
+work happened concurrently. ``on_fire`` itself is always invoked from the
+calling thread only, never from a worker thread.
 
 Every refusal (an unlicensed fire, a chooser returning a node that isn't a
 real enabled option, exceeding ``max_steps``) raises
@@ -96,6 +99,7 @@ from ..objects.tagged_powl.base import TaggedPOWL
 from ..objects.tagged_powl.choice_graph import ChoiceGraph
 from ..objects.tagged_powl.partial_order import PartialOrder
 from .marking import Marking
+from .phases import PhaseBoundary
 from .refusals import PowlRefusal
 
 __all__ = [
@@ -166,8 +170,17 @@ def _resolve_repeat(
 def _run_activity(
     node: Activity,
     trace: list[ExecutionStep],
+    on_fire: Callable[[ExecutionStep], Any] | None = None,
 ) -> None:
-    trace.append(ExecutionStep(node=node, occurrence_index=len(trace)))
+    step = ExecutionStep(node=node, occurrence_index=len(trace))
+    trace.append(step)
+    if on_fire is not None:
+        # Only ever reached from the calling thread: _run_node (sequential,
+        # never passed on_fire) never triggers this branch, and the
+        # concurrent path only ever passes on_fire down into single-node
+        # (calling-thread) recursion -- worker threads in
+        # _run_partial_order_concurrent are always given on_fire=None.
+        on_fire(step)
 
 
 def _run_partial_order(
@@ -196,6 +209,7 @@ def _run_choice_graph(
         [TaggedPOWL, Chooser, RepeatDecider, list[ExecutionStep], list[int]], None
     ]
     | None = None,
+    on_phase_complete: Callable[[PhaseBoundary], Any] | None = None,
 ) -> None:
     """Shared between :func:`replay` and :func:`replay_concurrent` -- a
     ``ChoiceGraph`` has no internal concurrency of its own (a real, single
@@ -233,9 +247,27 @@ def _run_choice_graph(
 
         if at_end:
             if not successors:
+                if on_phase_complete is not None:
+                    # Real, live phase boundary: this ChoiceGraph's own
+                    # chosen path has just fully completed (start->end,
+                    # this real replay's own actual path -- not a static
+                    # estimate). steps_through_boundary is the real,
+                    # observed cumulative fire count up to and including
+                    # this moment, on the calling thread only.
+                    on_phase_complete(
+                        PhaseBoundary(
+                            node=node, kind="SM_COMMITTED", steps_through_boundary=len(trace)
+                        )
+                    )
                 return
             cycles_completed += 1
             if not repeat_decider(node, cycles_completed):
+                if on_phase_complete is not None:
+                    on_phase_complete(
+                        PhaseBoundary(
+                            node=node, kind="SM_COMMITTED", steps_through_boundary=len(trace)
+                        )
+                    )
                 return
         elif not successors:
             raise ExecutionRefusal(
@@ -317,6 +349,8 @@ def _run_partial_order_concurrent(
     trace: list[ExecutionStep],
     step_budget: list[int],
     max_workers: int | None,
+    on_fire: Callable[[ExecutionStep], Any] | None = None,
+    on_phase_complete: Callable[[PhaseBoundary], Any] | None = None,
 ) -> None:
     """Real generation-based concurrent replacement for
     :func:`_run_partial_order`'s plain ``topological_sort()`` loop.
@@ -338,6 +372,17 @@ def _run_partial_order_concurrent(
     generation-then-node-index order (never thread-completion order); any
     worker's :class:`ExecutionRefusal` is re-raised afterward, picking the
     first one in that same deterministic order.
+
+    ``on_fire``, when given, is invoked once per real fired step,
+    incrementally: for a single-node generation it is threaded straight
+    through to the calling-thread recursion (fires as each individual node
+    fires, same as the non-concurrent path). For a genuine multi-member
+    generation, workers are always given ``on_fire=None`` -- never invoked
+    from a worker thread -- and instead, right after THIS generation's
+    workers have all completed and their sub-traces are merged onto the
+    calling thread's ``trace`` (not after the whole replay), the calling
+    thread itself calls ``on_fire`` for each of this generation's steps, in
+    the same deterministic generation-then-node-index order as the merge.
     """
     generations = [
         [child for child in gen if isinstance(child, TaggedPOWL)]
@@ -350,7 +395,14 @@ def _run_partial_order_concurrent(
 
         if len(generation) == 1:
             _run_node_concurrent(
-                generation[0], chooser, repeat_decider, trace, step_budget, max_workers
+                generation[0],
+                chooser,
+                repeat_decider,
+                trace,
+                step_budget,
+                max_workers,
+                on_fire,
+                on_phase_complete,
             )
             continue
 
@@ -359,7 +411,9 @@ def _run_partial_order_concurrent(
         workers = max_workers if max_workers is not None else len(generation)
         workers = max(1, workers)  # guard (e): never construct a 0-worker pool
 
-        results: list[tuple[list[ExecutionStep], int] | None] = [None] * len(generation)
+        results: list[tuple[list[ExecutionStep], int, list[PhaseBoundary]] | None] = (
+            [None] * len(generation)
+        )
         errors: list[ExecutionRefusal | None] = [None] * len(generation)
 
         def _worker(idx: int, child: TaggedPOWL) -> None:
@@ -368,15 +422,41 @@ def _run_partial_order_concurrent(
             # the real shared value at round start -- never the shared list
             # itself, so no worker thread ever mutates shared state.
             local_budget = [budget_at_round_start]
+            # Each worker also gets its own private phase-boundary log --
+            # real PhaseBoundary objects whose steps_through_boundary is
+            # LOCAL to this worker's own local_trace (i.e. how many of
+            # ITS OWN fires precede/include the boundary), never the
+            # shared/global count. Appending to this list happens only on
+            # this worker thread and touches no shared state, so it is
+            # safe -- but the real on_phase_complete callback itself is
+            # never invoked here; only recorded, for the calling thread to
+            # replay (with a corrected, real global count) after this
+            # whole generation joins, exactly mirroring the on_fire
+            # discipline above.
+            local_phase_events: list[PhaseBoundary] = []
+
+            def _record_phase_locally(boundary: PhaseBoundary) -> None:
+                local_phase_events.append(boundary)
+
             try:
+                # on_fire is always None here: a worker thread must never
+                # invoke on_fire. It is called by the calling thread below,
+                # only after this whole generation's workers have joined.
                 _run_node_concurrent(
-                    child, chooser, repeat_decider, local_trace, local_budget, max_workers
+                    child,
+                    chooser,
+                    repeat_decider,
+                    local_trace,
+                    local_budget,
+                    max_workers,
+                    None,
+                    _record_phase_locally if on_phase_complete is not None else None,
                 )
             except ExecutionRefusal as exc:
                 errors[idx] = exc
                 return
             consumed = budget_at_round_start - local_budget[0]
-            results[idx] = (local_trace, consumed)
+            results[idx] = (local_trace, consumed, local_phase_events)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(_worker, idx, child) for idx, child in enumerate(generation)]
@@ -391,9 +471,53 @@ def _run_partial_order_concurrent(
                 raise errors[idx]
 
         for idx in range(len(generation)):
-            local_trace, consumed = results[idx]  # type: ignore[misc]
+            local_trace, consumed, local_phase_events = results[idx]  # type: ignore[misc]
+            base_offset = len(trace)  # real global fire count before this worker's steps
             trace.extend(local_trace)
             step_budget[0] -= consumed
+            # Real generation-merge point: this whole generation's workers
+            # have joined and their steps (and any phase boundaries they
+            # crossed) are now safely known on the calling thread, so fire
+            # on_fire/on_phase_complete for them now -- not buffered until
+            # the whole replay returns -- interleaved in the same real
+            # chronological order they occurred inside this worker: every
+            # step inside a phase fires on_fire before that phase's own
+            # on_phase_complete, since local_phase_events was recorded in
+            # real append (completion) order and each event's LOCAL
+            # steps_through_boundary count tells us exactly how many of
+            # this worker's own fires precede/include it.
+            event_ptr = 0
+            for local_i, step in enumerate(local_trace):
+                if on_fire is not None:
+                    on_fire(step)
+                while (
+                    on_phase_complete is not None
+                    and event_ptr < len(local_phase_events)
+                    and local_phase_events[event_ptr].steps_through_boundary == local_i + 1
+                ):
+                    ev = local_phase_events[event_ptr]
+                    on_phase_complete(
+                        PhaseBoundary(
+                            node=ev.node,
+                            kind=ev.kind,
+                            steps_through_boundary=base_offset + ev.steps_through_boundary,
+                        )
+                    )
+                    event_ptr += 1
+            # Any remaining phase events (possible only for a boundary with
+            # zero real fires of its own, e.g. an empty ChoiceGraph) fire
+            # after all of this worker's steps, still before the next
+            # worker's steps -- real, deterministic order preserved.
+            while on_phase_complete is not None and event_ptr < len(local_phase_events):
+                ev = local_phase_events[event_ptr]
+                on_phase_complete(
+                    PhaseBoundary(
+                        node=ev.node,
+                        kind=ev.kind,
+                        steps_through_boundary=base_offset + ev.steps_through_boundary,
+                    )
+                )
+                event_ptr += 1
 
 
 def _run_node_concurrent(
@@ -403,13 +527,33 @@ def _run_node_concurrent(
     trace: list[ExecutionStep],
     step_budget: list[int],
     max_workers: int | None,
+    on_fire: Callable[[ExecutionStep], Any] | None = None,
+    on_phase_complete: Callable[[PhaseBoundary], Any] | None = None,
 ) -> None:
     """Concurrency-aware mirror of :func:`_run_node`. ``Activity`` and
     ``ChoiceGraph`` handling is byte-for-byte identical to :func:`_run_node`
     (no internal concurrency is possible for either); only the
     ``PartialOrder`` branch differs, delegating to
     :func:`_run_partial_order_concurrent` instead of the plain sequential
-    :func:`_run_partial_order`."""
+    :func:`_run_partial_order`.
+
+    ``on_fire``, when given, is only ever invoked from the calling thread
+    that reaches this function directly (never from inside a
+    :func:`_run_partial_order_concurrent` worker -- workers are always
+    invoked with ``on_fire=None``), incrementally as each real fire (an
+    ``Activity``) or each real generation-merge (a ``PartialOrder``) is
+    safely known, never buffered.
+
+    ``on_phase_complete``, when given, follows the identical discipline:
+    invoked only from the calling thread (a worker instead records its own
+    phase boundaries locally, replayed with a corrected real global count
+    once its generation joins -- see :func:`_run_partial_order_concurrent`),
+    the real moment this node's own ``PartialOrder``/``ChoiceGraph``
+    completion is safely known -- a ``PartialOrder`` right after
+    :func:`_run_partial_order_concurrent` returns (all its children real
+    and done), a ``ChoiceGraph`` from inside :func:`_run_choice_graph`
+    itself, right when its chosen path's start->end walk really completes.
+    """
     completed = 0
     while _resolve_repeat(node, completed, repeat_decider):
         step_budget[0] -= 1
@@ -418,11 +562,24 @@ def _run_node_concurrent(
                 f"REFUSED:MAX_STEPS_EXCEEDED node={node!r}", refusal=PowlRefusal.MAX_STEPS_EXCEEDED
             )
         if isinstance(node, Activity):
-            _run_activity(node, trace)
+            _run_activity(node, trace, on_fire)
         elif isinstance(node, PartialOrder):
             _run_partial_order_concurrent(
-                node, chooser, repeat_decider, trace, step_budget, max_workers
+                node, chooser, repeat_decider, trace, step_budget, max_workers, on_fire, on_phase_complete
             )
+            if on_phase_complete is not None:
+                # Real, live phase boundary: every child of this
+                # PartialOrder has now really completed (whether it ran on
+                # the calling thread directly or via a joined worker
+                # generation, already merged into `trace` above), so the
+                # real cumulative fire count len(trace) at this exact
+                # point is the real, honest steps_through_boundary -- not
+                # a static estimate.
+                on_phase_complete(
+                    PhaseBoundary(
+                        node=node, kind="MG_CONVERGED", steps_through_boundary=len(trace)
+                    )
+                )
         elif isinstance(node, ChoiceGraph):
             _run_choice_graph(
                 node,
@@ -431,8 +588,9 @@ def _run_node_concurrent(
                 trace,
                 step_budget,
                 run_node_fn=lambda n, c, r, t, b: _run_node_concurrent(
-                    n, c, r, t, b, max_workers
+                    n, c, r, t, b, max_workers, on_fire, on_phase_complete
                 ),
+                on_phase_complete=on_phase_complete,
             )
         else:
             raise ExecutionRefusal(
@@ -448,6 +606,7 @@ def replay_concurrent(
     chooser: Chooser,
     repeat_decider: RepeatDecider,
     on_fire: Callable[[ExecutionStep], Any] | None = None,
+    on_phase_complete: Callable[[PhaseBoundary], Any] | None = None,
     max_steps: int = _DEFAULT_MAX_STEPS,
     max_workers: int | None = None,
 ) -> tuple[ExecutionStep, ...]:
@@ -460,17 +619,40 @@ def replay_concurrent(
     docstring's Concurrency section and :func:`_run_partial_order_concurrent`
     for the full synchronization discipline).
 
-    ``on_fire``, if given, is invoked once per real fired
-    :class:`ExecutionStep`, sequentially on the calling thread, in the same
-    deterministic order as the returned tuple -- after the entire replay has
-    completed, never from a worker thread and never in thread-completion
-    order.
+    ``on_fire``, if given, is invoked incrementally, DURING the walk --
+    never buffered to the end. It fires as soon as each real step is safely
+    known on the calling thread: immediately after each individual
+    ``Activity`` fire for sequential paths (single-generation
+    ``PartialOrder`` members, ``ChoiceGraph`` path selections, plain
+    ``Activity`` fires), and once per real ``PartialOrder`` generation, right
+    after that generation's concurrent workers have all joined and their
+    sub-traces are merged onto the calling thread's trace (not after the
+    whole replay). Always sequentially on the calling thread, in the same
+    deterministic generation-then-node-index order as the returned tuple --
+    never from a worker thread, never in thread-completion order.
+
+    ``on_phase_complete``, if given, is invoked with a real, LIVE
+    :class:`~powl.execution.phases.PhaseBoundary` -- built from this
+    specific replay's own actually-observed step count, never the static
+    lower-bound estimate :func:`~powl.execution.phases.phase_boundaries`
+    would compute in advance -- at the exact real moment each
+    ``PartialOrder``'s children have all really completed
+    (``kind="MG_CONVERGED"``) or each ``ChoiceGraph``'s actually-chosen
+    path has really fully completed (``kind="SM_COMMITTED"``). These are
+    exactly the points at which this replay's own state is real and
+    unambiguous: below an ``MG_CONVERGED`` boundary every one of that
+    ``PartialOrder``'s children genuinely finished; below an
+    ``SM_COMMITTED`` boundary exactly one real ``ChoiceGraph`` path
+    genuinely committed and completed -- never a partial/ambiguous mix.
+    Same threading discipline as ``on_fire``: always on the calling thread
+    only, incrementally, in real deterministic order matching the
+    generation-then-node-index order of the returned trace, and for every
+    step inside a phase, that step's own ``on_fire`` call happens before
+    that phase's own ``on_phase_complete`` call.
     """
     trace: list[ExecutionStep] = []
     step_budget = [max_steps]
-    _run_node_concurrent(model, chooser, repeat_decider, trace, step_budget, max_workers)
-    result = tuple(trace)
-    if on_fire is not None:
-        for step in result:
-            on_fire(step)
-    return result
+    _run_node_concurrent(
+        model, chooser, repeat_decider, trace, step_budget, max_workers, on_fire, on_phase_complete
+    )
+    return tuple(trace)

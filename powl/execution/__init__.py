@@ -14,6 +14,7 @@ from .engine import (
     replay_concurrent,
 )
 from .marking import Marking
+from .phases import PhaseBoundary, phase_boundaries
 from .refusals import PowlRefusal
 
 __all__ = [
@@ -22,11 +23,13 @@ __all__ = [
     "ExecutionRefusal",
     "ExecutionStep",
     "Marking",
+    "PhaseBoundary",
     "PowlRefusal",
     "RepeatDecider",
     "check_conformance",
     "enabled",
     "is_final",
+    "phase_boundaries",
     "replay",
     "replay_concurrent",
 ]

@@ -26,37 +26,43 @@ Be precise about isolation, not merely asserted
 -------------------------------------------------
 Read literally, per the real, current ``replay_concurrent`` signature in
 ``engine.py``: ``on_fire: Callable[[ExecutionStep], Any] | None`` is invoked
-**once per fired step, sequentially, on the calling thread, only AFTER the
-entire replay has already completed** -- not from a worker thread, and not
-per structural "round" (``replay_concurrent``'s own docstring: "after the
-entire replay has completed"; verified in this module's own read of
-``engine.py`` before writing this file). There is no live per-round
-boundary exposed to ``on_fire`` at all -- by the time ``on_fire`` is called
-even once, EVERY worker thread engine.py's own ``ThreadPoolExecutor`` ever
-created has already finished and been torn down (each ``with
-ThreadPoolExecutor(...)`` block in ``_run_partial_order_concurrent`` exits,
-joining its workers, before ``_run_node_concurrent`` returns up to
-``replay_concurrent``, which only then starts calling ``on_fire``).
+incrementally, DURING the walk -- never buffered until the whole replay
+returns. For a sequential fire (a plain ``Activity``, a ``ChoiceGraph`` path
+selection, or a single-member ``PartialOrder`` generation) it fires right
+after that individual step is appended. For a genuine multi-member
+``PartialOrder`` generation fired concurrently, it fires once that specific
+generation's workers have all joined and their sub-traces are merged onto
+the calling thread's trace -- a real per-round boundary, at the
+generation-merge point inside ``_run_partial_order_concurrent``, not at the
+end of the whole replay. Always sequentially, on the calling thread only,
+in the same deterministic order as the final returned trace -- never from a
+worker thread (verified in this module's own read of ``engine.py`` before
+writing this note).
 
-Consequently: **a slow binding can never block "the next round's
-structural firing," because by the time any binding runs, there is no
-"next round" of structural firing left to block -- structural firing and
-binding invocation are two entirely sequential phases of one
-``replay_with_bindings`` call, not two pools running concurrently with
-each other.** This module does not claim the two pools give live
-pipeline-style overlap between structural firing and binding invocation;
-that isolation was never built, and asserting it would overclaim. What IS
-real: this module's own binding-invocation pool still fires all matched
+This module's own ``_on_fire`` callback (below) does nothing but accumulate
+each step into ``fired`` in that same real order as it arrives -- it never
+invokes an ``action_bindings`` callable itself. Consequently there is still
+no live pipeline-style overlap between structural firing and binding
+invocation in THIS module: bindings are only invoked, as a real concurrent
+batch, once ``replay_concurrent`` has fully returned and ``fired`` holds
+every step. That isolation is a real design choice of this adapter (kept
+because a caller-supplied binding could arbitrarily block or reorder
+recording if invoked from inside a generation-merge callback), not a
+limitation of what the underlying engine now exposes -- the engine's
+``on_fire`` is genuinely incremental as of this module's most recent
+verification; this module simply chooses not to invoke bindings from it.
+What IS real: this module's own binding-invocation pool fires all matched
 bindings for the whole replay CONCURRENTLY with each other (not one at a
 time), exactly mirroring engine.py's own (a)-(e) discipline for a single
 batch -- invoke concurrently, collect results/errors per-index, then
 report/record sequentially in deterministic order, re-raising the first
 error (in that same deterministic order) only after recording every step.
 
-Because the engine's real ``on_fire`` hook has no round concept, "the
-round" this module records/raises over is the entire replay's fired-step
-sequence for one ``replay_with_bindings`` call -- the only granularity the
-real API actually offers.
+Because this module chooses to batch all bindings after the full replay
+rather than per-generation, "the round" this module records/raises over is
+still the entire replay's fired-step sequence for one
+``replay_with_bindings`` call -- a real choice made by this module, not a
+constraint of the underlying ``on_fire`` API.
 """
 
 from __future__ import annotations
@@ -95,10 +101,13 @@ def replay_with_bindings(
     docstring:
 
     (a) Drive ``replay_concurrent`` with a real ``on_fire`` callback that
-        merely accumulates the real, already-fired, already-ordered steps
-        (no binding is invoked from inside ``on_fire`` itself -- ``on_fire``
-        runs on the calling thread only after the whole structural replay
-        has completed, per the real signature read from ``engine.py``).
+        merely accumulates each real fired step, in real deterministic
+        order, as it arrives (no binding is invoked from inside ``on_fire``
+        itself -- this module deliberately defers all binding invocation
+        until after the whole structural replay has completed, even though
+        the engine's own ``on_fire`` now fires incrementally per real
+        generation-merge/individual fire; see this module's own docstring
+        for why).
     (b) Once ``replay_concurrent`` returns, look up
         ``action_bindings.get(step.node.label)`` for every accumulated step
         and invoke every match CONCURRENTLY in a real
@@ -123,11 +132,11 @@ def replay_with_bindings(
     fired: list[ExecutionStep] = []
 
     def _on_fire(step: ExecutionStep) -> None:
-        # (a) Pure accumulation. No binding invocation here: on_fire, per
-        # the real engine.py contract, only ever runs sequentially on the
-        # calling thread, after the entire structural replay is done -- so
-        # there is nothing to gain, and real ordering discipline to lose,
-        # by invoking bindings mid-callback instead of after the fact.
+        # (a) Pure accumulation. on_fire now runs incrementally, per real
+        # generation-merge/individual fire, always on the calling thread, in
+        # real deterministic order -- but this module still deliberately
+        # defers all binding invocation until replay_concurrent returns and
+        # `fired` holds the whole trace (see module docstring for why).
         fired.append(step)
 
     replay_concurrent(
