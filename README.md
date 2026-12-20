@@ -1,3 +1,9 @@
+> **This checkout is the operator fork carrying the Lean 4 formalization.**
+> **README_LEAN.md is the authoritative documentation for THIS tree** (a proof-oriented Lean 4
+> model of the whole repository surface; see its Boundary, Build, and verification-rail sections).
+> The remainder of this file documents the upstream POWL Miner (Streamlit app, Docker image,
+> pip package) and is retained for provenance.
+
 # 🔍 POWL Miner
 **Process Mining with the Partially Ordered Workflow Language**
 
