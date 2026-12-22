@@ -139,7 +139,7 @@ class XORMiner:
         else:
             source = node
         other_labels = get_leaves(other_node)
-        if other_labels.issubset(label_mapping.keys()):
+        if other_labels and other_labels.issubset(label_mapping.keys()):
             target = label_mapping[other_labels.pop()]
         else:
             target = other_node
