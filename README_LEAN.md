@@ -42,7 +42,7 @@ lake build
 lake exe powlVerifier
 ```
 
-`mathlib` and Lean are pinned together at `v4.32.1`.
+`lean-toolchain` (`leanprover/lean4:v4.37.1`) and `lakefile.toml` (`mathlib` `rev = "v4.37.1"`) pin Lean and `mathlib` at `v4.37.1`. **Manifest drift:** `lake-manifest.json` still pins `mathlib` at `inputRev: "v4.32.1"` (`Cli` at `inputRev: "v4.32.0"`) and does not yet list the `chatman_lean_core` path dependency declared in `lakefile.toml`; re-resolution of `lake-manifest.json` is required before a lockfile-consistent `v4.37.1` build.
 
 ## Verification rail
 
@@ -73,3 +73,11 @@ The next proof sequence is:
    when every active node's `min_freq` has been met. Named here per this
    file's own discipline; not discharged yet, matching the standing of
    items 1-7.
+
+## Honest standing
+
+- `PARTIAL_ALIVE`
+- `ga_eligible = false`
+- `LEAN_EMIT_PHASE0_NO_TRANS_VALIDATOR`
+- `SHA-512-CHAIN-PHASE0`
+- Refusal band `0xEC01..0xEC07` is locally reserved in `PowlCore.RefusalCodes` / `POWL.CoreBridge.PowlRefusal` and is **not yet registered** in `/Users/sac/sjira/rules/graphlaw/refusal_registry.toml` (disjoint from `0xE501` = `UNGROUNDED_FACT`).

@@ -5,10 +5,27 @@ defaultTargets = ["POWL"]
 [[require]]
 name = "mathlib"
 scope = "leanprover-community"
-rev = "v4.32.1"
+rev = "v4.37.1"
 
+[[require]]
+name = "chatman_lean_core"
+path = "/Users/sac/chatman-lean-core"
+
+# NOTE: `srcDir` intentionally remains "." (NOT "powl").
+# Lake 4.37.1 resolves `mod` via `Lean.modToFilePath srcDir mod "lean"`:
+# - `POWL.lean` sits at repo root, while submodules sit under lowercase `powl/`.
+# - Setting `srcDir = "powl"` would break BOTH macOS and Linux by looking for
+#   `powl/POWL.lean` and `powl/POWL/*.lean` (neither exists).
+# - No Lake TOML key maps uppercase module prefix `POWL` to lowercase `powl/`.
+#   Case-sensitive Linux builds require moving Lean sources into `<dir>/POWL/`
+#   (with `POWL.lean` at `<dir>/POWL.lean` and `srcDir = "<dir>"`).
 [[lean_lib]]
 name = "POWL"
+roots = ["POWL", "POWL.CoreBridge", "POWL.EmitManifest"]
+
+[[lean_lib]]
+name = "POWLTests"
+roots = ["POWL.CoreBridgeTests"]
 
 [[lean_exe]]
 name = "powlVerifier"

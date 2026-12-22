@@ -11,3 +11,5 @@ import POWL.Process.Visualization
 import POWL.Process.PublicAPI
 import POWL.Repository.Coverage
 import POWL.Examples
+import POWL.CoreBridge
+import POWL.EmitManifest

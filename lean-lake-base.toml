@@ -1,0 +1,10 @@
+pack = "ggen-marketplace/packs/lean-lake-base-pack"
+pack_version = "26.12.21"
+package_name = "powlFormal"
+package_version = "0.1.0"
+lib_name = "POWL"
+exe_name = "powlVerifier"
+exe_root = "Main"
+require_mathlib = true
+mathlib_rev = "v4.37.1"
+lean_toolchain = "leanprover/lean4:v4.37.1"

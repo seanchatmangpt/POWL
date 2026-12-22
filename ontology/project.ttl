@@ -1,0 +1,72 @@
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix lb: <urn:oid:1.3.6.1.4.1.0.20.20261221.2#> .
+
+<urn:powl:ontology:project>
+    a owl:Ontology ;
+    rdfs:label "powlFormal project ontology" ;
+    owl:imports <urn:oid:1.3.6.1.4.1.0.20.20261221.2> .
+
+<urn:powl:project:powlFormal>
+    a lb:Project ;
+    lb:packageName "powlFormal"^^xsd:string ;
+    lb:packageVersion "0.1.0"^^xsd:string ;
+    lb:libName "POWL"^^xsd:string ;
+    lb:leanToolchain "leanprover/lean4:v4.37.1"^^xsd:string .
+
+<urn:powl:module:POWL.Foundation.Frequency>
+    a lb:Module ;
+    lb:moduleName "POWL.Foundation.Frequency"^^xsd:string .
+
+<urn:powl:module:POWL.Foundation.Relation>
+    a lb:Module ;
+    lb:moduleName "POWL.Foundation.Relation"^^xsd:string .
+
+<urn:powl:module:POWL.Semantics.Language>
+    a lb:Module ;
+    lb:moduleName "POWL.Semantics.Language"^^xsd:string .
+
+<urn:powl:module:POWL.Model>
+    a lb:Module ;
+    lb:moduleName "POWL.Model"^^xsd:string .
+
+<urn:powl:module:POWL.Process.EventLog>
+    a lb:Module ;
+    lb:moduleName "POWL.Process.EventLog"^^xsd:string .
+
+<urn:powl:module:POWL.Process.Interchange>
+    a lb:Module ;
+    lb:moduleName "POWL.Process.Interchange"^^xsd:string .
+
+<urn:powl:module:POWL.Process.Discovery>
+    a lb:Module ;
+    lb:moduleName "POWL.Process.Discovery"^^xsd:string .
+
+<urn:powl:module:POWL.Process.Normalization>
+    a lb:Module ;
+    lb:moduleName "POWL.Process.Normalization"^^xsd:string .
+
+<urn:powl:module:POWL.Process.Conversion>
+    a lb:Module ;
+    lb:moduleName "POWL.Process.Conversion"^^xsd:string .
+
+<urn:powl:module:POWL.Process.Visualization>
+    a lb:Module ;
+    lb:moduleName "POWL.Process.Visualization"^^xsd:string .
+
+<urn:powl:module:POWL.Process.PublicAPI>
+    a lb:Module ;
+    lb:moduleName "POWL.Process.PublicAPI"^^xsd:string .
+
+<urn:powl:module:POWL.Repository.Coverage>
+    a lb:Module ;
+    lb:moduleName "POWL.Repository.Coverage"^^xsd:string .
+
+<urn:powl:module:POWL.Examples>
+    a lb:Module ;
+    lb:moduleName "POWL.Examples"^^xsd:string .
+
+<urn:powl:audit:POWL.Repository.coverage_complete>
+    a lb:AuditedDecl ;
+    lb:declName "POWL.Repository.coverage_complete"^^xsd:string .
